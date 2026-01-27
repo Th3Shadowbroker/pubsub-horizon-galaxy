@@ -29,25 +29,27 @@ public class JsonPathFilters {
             return jsonEventData;
         }
 
+        var evalListener = new JsonPathEvaluationListener();
         var parseCtx = JsonPath.using(Configuration.defaultConfiguration()
                 .jsonProvider(new JsonPathJacksonJsonProvider())
                 .mappingProvider(new JacksonMappingProvider())
+                .setEvaluationListeners(evalListener)
                 .setOptions(
                         Option.SUPPRESS_EXCEPTIONS,
                         Option.DEFAULT_PATH_LEAF_TO_NULL
                 ));
 
         return switch (filterMode) {
-            case INCLUDE -> applyIncludeFilter(parseCtx, responseFilter, jsonEventData);
+            case INCLUDE -> applyIncludeFilter(parseCtx, evalListener, responseFilter, jsonEventData);
             case EXCLUDE -> applyExcludeFilter(parseCtx, responseFilter, jsonEventData);
             case null -> {
                 log.warn("response filter mode is null, defaulting to INCLUDE");
-                yield applyIncludeFilter(parseCtx, responseFilter, jsonEventData);
+                yield applyIncludeFilter(parseCtx, evalListener, responseFilter, jsonEventData);
             }
         };
     }
 
-    private static JsonNode applyIncludeFilter(ParseContext parseCtx, List<String> responseFilter, JsonNode data) {
+    private static JsonNode applyIncludeFilter(ParseContext parseCtx, JsonPathEvaluationListener evalListener, List<String> responseFilter, JsonNode data) {
         var eventCtx = parseCtx.parse(data);
         var filteredCtx = parseCtx.parse(objectMapper.createObjectNode());
 
@@ -55,7 +57,8 @@ public class JsonPathFilters {
             var pathValue = eventCtx.read(path);
             if (Objects.nonNull(pathValue)) {
                 String targetPath = getTargetPath(path);
-                ensureParentPathExists(filteredCtx, targetPath);
+                //ensureParentPathExists(filteredCtx, targetPath);
+                evalListener.makePaths(filteredCtx);
 
                 if (isFilterExpression(path)) {
                     filteredCtx = filteredCtx.set(targetPath, pathValue);
