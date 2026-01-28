@@ -77,6 +77,83 @@ class JsonPathFiltersTest {
             assertDoesNotThrow(() -> System.out.println(objectMapper.writeValueAsString(includeJsonNode)));
         }
 
+        // Include with multiple levels and overlapping paths
+        {
+            var jsonStringComplex = """
+                {
+                    "a": {
+                        "b": {
+                            "c": 1,
+                            "d": 2
+                        },
+                        "e": 3
+                    },
+                    "f": [
+                        {"g": 1, "h": 2},
+                        {"g": 3, "h": 4}
+                    ]
+                }
+                """;
+            JsonNode jsonNodeComplex = null;
+            try {
+                jsonNodeComplex = objectMapper.readTree(jsonStringComplex);
+            } catch (JsonProcessingException ex) {
+                fail(ex);
+            }
+
+            var includeJsonNode = JsonPathFilters.applyJsonPathResponseFilter(
+                    List.of("$.a.b.c", "$.f[?(@.g == 3)]"),
+                    ResponseFilterMode.INCLUDE,
+                    jsonNodeComplex
+            );
+
+            assertFalse(includeJsonNode.at("/a/b/c").isMissingNode());
+            assertEquals(1, includeJsonNode.at("/a/b/c").asInt());
+            assertTrue(includeJsonNode.at("/a/b/d").isMissingNode());
+            assertTrue(includeJsonNode.at("/a/e").isMissingNode());
+            
+            assertFalse(includeJsonNode.at("/f").isMissingNode());
+            var filteredF = Lists.newArrayList(includeJsonNode.at("/f").elements());
+            assertEquals(1, filteredF.size());
+            assertEquals(3, filteredF.get(0).at("/g").asInt());
+            assertEquals(4, filteredF.get(0).at("/h").asInt());
+        }
+
+        // Include with wildcard
+        {
+            var jsonStringWildcard = """
+                {
+                    "items": [
+                        {"id": 1, "name": "item1", "hidden": "secret1"},
+                        {"id": 2, "name": "item2", "hidden": "secret2"}
+                    ]
+                }
+                """;
+            JsonNode jsonNodeWildcard = null;
+            try {
+                jsonNodeWildcard = objectMapper.readTree(jsonStringWildcard);
+            } catch (JsonProcessingException ex) {
+                fail(ex);
+            }
+
+            var includeJsonNode = JsonPathFilters.applyJsonPathResponseFilter(
+                    List.of("$.items[*].id", "$.items[*].name"),
+                    ResponseFilterMode.INCLUDE,
+                    jsonNodeWildcard
+            );
+
+            assertFalse(includeJsonNode.at("/items").isMissingNode());
+            var items = includeJsonNode.at("/items");
+            assertTrue(items.isArray());
+            assertEquals(2, items.size());
+            assertEquals(1, items.get(0).at("/id").asInt());
+            assertEquals("item1", items.get(0).at("/name").asText());
+            assertTrue(items.get(0).at("/hidden").isMissingNode());
+            assertEquals(2, items.get(1).at("/id").asInt());
+            assertEquals("item2", items.get(1).at("/name").asText());
+            assertTrue(items.get(1).at("/hidden").isMissingNode());
+        }
+
         // Exclude
         {
             var excludeJsonNode = JsonPathFilters.applyJsonPathResponseFilter(List.of("$.buzz[?(@.value == 21)]", "$.numbers[?(@ < 3)]", "foo.@prefixed"), ResponseFilterMode.EXCLUDE, jsonNode.deepCopy());

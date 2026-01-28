@@ -6,14 +6,15 @@ package de.telekom.horizon.galaxy.filters;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.JsonNodeType;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jayway.jsonpath.*;
 import com.jayway.jsonpath.spi.mapper.JacksonMappingProvider;
 import de.telekom.eni.pandora.horizon.kubernetes.resource.SubscriptionTrigger.ResponseFilterMode;
 import lombok.extern.slf4j.Slf4j;
 
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Objects;
+import java.util.*;
 
 @Slf4j
 public class JsonPathFilters {
@@ -49,23 +50,136 @@ public class JsonPathFilters {
 
     private static JsonNode applyIncludeFilter(ParseContext parseCtx, List<String> responseFilter, JsonNode data) {
         var eventCtx = parseCtx.parse(data);
-        var filteredCtx = parseCtx.parse(objectMapper.createObjectNode());
+        var resultNode = objectMapper.createObjectNode();
 
-        for (var path : responseFilter) {
-            var pathValue = eventCtx.read(path);
-            if (Objects.nonNull(pathValue)) {
-                String targetPath = getTargetPath(path);
-                ensureParentPathExists(filteredCtx, targetPath);
+        Set<String> allMatchingPaths = new HashSet<>();
+        Configuration pathConfig = Configuration.builder()
+                .jsonProvider(new com.jayway.jsonpath.spi.json.JacksonJsonProvider())
+                .mappingProvider(new JacksonMappingProvider())
+                .options(Option.AS_PATH_LIST, Option.SUPPRESS_EXCEPTIONS)
+                .build();
 
-                if (isFilterExpression(path)) {
-                    filteredCtx = filteredCtx.set(targetPath, pathValue);
-                } else {
-                    filteredCtx = filteredCtx.set(path, pathValue);
+        for (String filter : responseFilter) {
+            try {
+                String filterToUse = filter.startsWith("$") ? filter : "$." + filter;
+                Object parsedData = pathConfig.jsonProvider().parse(objectMapper.writeValueAsString(data));
+                List<String> paths = JsonPath.using(pathConfig).parse(parsedData).read(filterToUse);
+                if (paths != null) {
+                    allMatchingPaths.addAll(paths);
                 }
+            } catch (Exception e) {
+                log.debug("Error evaluating JsonPath filter: {}", filter, e);
             }
         }
 
-        return filteredCtx.json();
+        List<String> sortedPaths = new ArrayList<>(allMatchingPaths);
+        Collections.sort(sortedPaths);
+
+        for (String path : sortedPaths) {
+            JsonNode value = eventCtx.read(path);
+            setNodeByPath(resultNode, path, value);
+        }
+
+        compactArrays(resultNode);
+
+        return resultNode;
+    }
+
+    private static void compactArrays(JsonNode node) {
+        if (node.isObject()) {
+            node.fields().forEachRemaining(entry -> compactArrays(entry.getValue()));
+        } else if (node.isArray()) {
+            ArrayNode arrayNode = (ArrayNode) node;
+            for (int i = arrayNode.size() - 1; i >= 0; i--) {
+                if (arrayNode.get(i).isNull()) {
+                    arrayNode.remove(i);
+                } else {
+                    compactArrays(arrayNode.get(i));
+                }
+            }
+        }
+    }
+
+    private static void setNodeByPath(ObjectNode root, String path, JsonNode value) {
+        if ("$".equals(path)) {
+            // Should we support replacing the whole root? Usually not expected in applyIncludeFilter
+            return;
+        }
+
+        // Canonical paths are like $['a']['b'][0]['c']
+        List<String> fragments = parseCanonicalPath(path);
+        JsonNode current = root;
+
+        for (int i = 0; i < fragments.size(); i++) {
+            String fragment = fragments.get(i);
+            boolean isLast = (i == fragments.size() - 1);
+
+            if (fragment.startsWith("[")) {
+                // Array index or quoted property
+                String content = fragment.substring(1, fragment.length() - 1);
+                if (content.startsWith("'")) {
+                    // Property: ['foo']
+                    String propertyName = content.substring(1, content.length() - 1);
+                    if (isLast) {
+                        ((ObjectNode) current).set(propertyName, value);
+                    } else {
+                        JsonNode next = current.get(propertyName);
+                        if (next == null || next.isNull()) {
+                            next = fragments.get(i + 1).startsWith("[") && !fragments.get(i+1).startsWith("['") 
+                                    ? objectMapper.createArrayNode() : objectMapper.createObjectNode();
+                            ((ObjectNode) current).set(propertyName, next);
+                        }
+                        current = next;
+                    }
+                } else {
+                    // Index: [0]
+                    int index = Integer.parseInt(content);
+                    ArrayNode arrayNode = (ArrayNode) current;
+                    while (arrayNode.size() <= index) {
+                        arrayNode.addNull();
+                    }
+                    if (isLast) {
+                        arrayNode.set(index, value);
+                    } else {
+                        JsonNode next = arrayNode.get(index);
+                        if (next == null || next.isNull()) {
+                            next = fragments.get(i + 1).startsWith("[") && !fragments.get(i+1).startsWith("['")
+                                    ? objectMapper.createArrayNode() : objectMapper.createObjectNode();
+                            arrayNode.set(index, next);
+                        }
+                        current = next;
+                    }
+                }
+            }
+        }
+    }
+
+    private static List<String> parseCanonicalPath(String path) {
+        List<String> fragments = new ArrayList<>();
+        if (!path.startsWith("$")) return fragments;
+
+        StringBuilder current = new StringBuilder();
+        int bracketDepth = 0;
+        for (int i = 1; i < path.length(); i++) {
+            char c = path.charAt(i);
+            if (c == '[') {
+                if (bracketDepth == 0 && !current.isEmpty()) {
+                    // This shouldn't happen in canonical paths which use brackets for everything
+                }
+                bracketDepth++;
+                current.append(c);
+            } else if (c == ']') {
+                bracketDepth--;
+                current.append(c);
+                if (bracketDepth == 0) {
+                    fragments.add(current.toString());
+                    current.setLength(0);
+                }
+            } else {
+                current.append(c);
+            }
+        }
+        return fragments;
     }
 
     private static JsonNode applyExcludeFilter(ParseContext parseCtx, List<String> responseFilter, JsonNode data) {
@@ -76,70 +190,4 @@ public class JsonPathFilters {
         return filteredCtx.json();
     }
 
-    private static boolean isFilterExpression(String path) {
-        return path.contains("[?(") || path.contains("[?@");
-    }
-
-    /**
-     * Returns the target path for a filter expression or the array targeted by a filter expression.
-     * @param path the JSON path as is.
-     * @return the path to the array targeted by the JSON path or the JSON path itself if it is not a filter expression.
-     */
-    private static String getTargetPath(String path) {
-        int filterStart = path.indexOf("[?(");
-        if (filterStart == -1) {
-            filterStart = path.indexOf("[?@");
-        }
-        if (filterStart != -1) {
-            return path.substring(0, filterStart);
-        }
-        return path;
-    }
-
-    /**
-     * Ensure the given path exists within the given context and create it if it does not.
-     * @param ctx the context of the JSON document
-     * @param path the path to check and/or create
-     */
-    private static void ensureParentPathExists(DocumentContext ctx, String path) {
-        String pathWithoutRoot = path.startsWith("$.") ? path.substring(2) : path;
-
-        List<String> parts = new ArrayList<>();
-        StringBuilder current = new StringBuilder();
-        int bracketDepth = 0;
-        
-        for (char c : pathWithoutRoot.toCharArray()) {
-            if (c == '[') {
-                bracketDepth++;
-                current.append(c);
-            } else if (c == ']') {
-                bracketDepth--;
-                current.append(c);
-            } else if (c == '.' && bracketDepth == 0) {
-                if (!current.isEmpty()) {
-                    parts.add(current.toString());
-                    current = new StringBuilder();
-                }
-            } else {
-                current.append(c);
-            }
-        }
-        if (!current.isEmpty()) {
-            parts.add(current.toString());
-        }
-
-        StringBuilder currentPath = new StringBuilder("$");
-        for (int i = 0; i < parts.size() - 1; i++) {
-            String part = parts.get(i);
-            if (part.contains("[")) {
-                part = part.substring(0, part.indexOf('['));
-            }
-            currentPath.append(".").append(part);
-            
-            Object existing = ctx.read(currentPath.toString());
-            if (existing == null) {
-                ctx.set(currentPath.toString(), objectMapper.createObjectNode());
-            }
-        }
-    }
 }
