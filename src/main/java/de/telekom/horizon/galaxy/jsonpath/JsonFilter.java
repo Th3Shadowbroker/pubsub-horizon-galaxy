@@ -8,8 +8,9 @@ import com.jayway.jsonpath.Configuration;
 import com.jayway.jsonpath.DocumentContext;
 import com.jayway.jsonpath.JsonPath;
 import com.jayway.jsonpath.Option;
-import com.jayway.jsonpath.spi.json.JacksonJsonNodeJsonProvider;
+import com.jayway.jsonpath.spi.json.JacksonJsonProvider;
 import com.jayway.jsonpath.spi.mapper.JacksonMappingProvider;
+import de.telekom.horizon.galaxy.filters.JsonPathJacksonJsonProvider;
 import lombok.Getter;
 
 import java.util.ArrayList;
@@ -39,14 +40,35 @@ public class JsonFilter {
      * @return a JsonIndex containing the filtered and indexed JSON paths
      */
     public static JsonFilter of(ObjectNode node, List<String> filters) {
-        var parsed = parseOriginal(node);
-        var indexedPaths = new ArrayList<String>();
+        var data = JsonPath.using(
+                Configuration.builder()
+                        .jsonProvider(new JsonPathJacksonJsonProvider())
+                        .mappingProvider(new JacksonMappingProvider())
+                        .options(Option.AS_PATH_LIST, Option.DEFAULT_PATH_LEAF_TO_NULL)
+                        .build()
+        ).parse(node);
 
+        var structureParseCtx = Configuration.builder()
+                .jsonProvider(new JacksonJsonProvider())
+                .mappingProvider(new JacksonMappingProvider())
+                .options(Option.AS_PATH_LIST, Option.SUPPRESS_EXCEPTIONS)
+                .build();
+
+        var indexedPaths = new ArrayList<String>();
         for (var filter : filters) {
             var prefixedFilter = filter.startsWith("$") ? filter : "$." + filter;
-            List<String> paths = parsed.read(prefixedFilter);
-            if (paths != null) {
+
+            Object structureObj = structureParseCtx.jsonProvider().parse(data.jsonString());
+            Object result = JsonPath.using(structureParseCtx).parse(structureObj).read(prefixedFilter);
+            if (result instanceof List<?> paths) {
                 for (var path : paths) {
+                    if (path instanceof String s && s.startsWith("$")) {
+                        indexedPaths.add(s);
+                    }
+                }
+            } else if (result instanceof ArrayNode arrayNode) {
+                for (var pathNode : arrayNode) {
+                    var path = pathNode.asText();
                     if (path.startsWith("$")) {
                         indexedPaths.add(path);
                     }
@@ -54,26 +76,7 @@ public class JsonFilter {
             }
         }
 
-        return new JsonFilter(indexedPaths, parsed);
-    }
-
-    /**
-     * Parses the given ObjectNode into a DocumentContext using a custom JsonPath configuration to parse the node
-     * as a path list, with defaulting path leafs to null.
-     *
-     * @param node the ObjectNode to be parsed into a DocumentContext
-     * @return a DocumentContext representing the parsed JSON content with the applied configuration
-     */
-    private static DocumentContext parseOriginal(ObjectNode node) {
-        var config = Configuration.defaultConfiguration()
-                .jsonProvider(new JacksonJsonNodeJsonProvider())
-                .mappingProvider(new JacksonMappingProvider())
-                .setOptions(
-                        Option.AS_PATH_LIST,
-                        Option.DEFAULT_PATH_LEAF_TO_NULL
-                );
-
-        return JsonPath.using(config).parse(node);
+        return new JsonFilter(indexedPaths, data);
     }
 
     /**
@@ -125,24 +128,6 @@ public class JsonFilter {
 
 
         return parts;
-    }
-
-    /**
-     * Creates a blank DocumentContext using a custom JsonPath configuration to parse the node as a path list,
-     * suppressing any exceptions.
-     *
-     * @return a DocumentContext representing an empty JSON object with the applied configuration
-     */
-    private DocumentContext createBlankContext() {
-        var config = Configuration.defaultConfiguration()
-                .jsonProvider(new JacksonJsonNodeJsonProvider())
-                .mappingProvider(new JacksonMappingProvider())
-                .setOptions(
-                        Option.AS_PATH_LIST,
-                        Option.SUPPRESS_EXCEPTIONS
-                );
-
-        return JsonPath.using(config).parse(objectMapper.createObjectNode());
     }
 
     /**
